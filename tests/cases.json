@@ -1,0 +1,7 @@
+{
+  "ocr_core": {
+    "arc": true,
+    "out": "tests/conformance/ocr_core.out",
+    "src": "tests/conformance/ocr_core.zan"
+  }
+}
