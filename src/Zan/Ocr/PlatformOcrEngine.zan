@@ -12,7 +12,7 @@ public class PlatformOcrEngine : IOcrEngine {
     public string EngineName() {
 #if MACOS
         return PlatformOcrEngine.HasVisionFramework() ? "macOS.Vision+Tesseract" : "macOS.Tesseract";
-#elif LINUX
+#elif LINUX && !ANDROID && !OHOS
         return "Linux.Tesseract";
 #elif WINDOWS
         return "Windows.Tesseract";
@@ -31,14 +31,19 @@ public class PlatformOcrEngine : IOcrEngine {
     }
 
     public bool IsAvailable() {
+#if MACOS || WINDOWS || (LINUX && !ANDROID && !OHOS)
         List<string> args = new List<string>();
         args.Add("--version");
         ProcessResult res = Process.CaptureSafe("tesseract", args, 3000);
         return res.exitCode == 0;
+#else
+        return false;
+#endif
     }
 
     public List<string> ListLanguages() {
         List<string> langs = new List<string>();
+#if MACOS || WINDOWS || (LINUX && !ANDROID && !OHOS)
         List<string> args = new List<string>();
         args.Add("--list-langs");
         ProcessResult res = Process.CaptureSafe("tesseract", args, 3000);
@@ -49,6 +54,7 @@ public class PlatformOcrEngine : IOcrEngine {
             if (line.StartsWith("List of available")) { continue; }
             langs.Add(line);
         }
+#endif
         return langs;
     }
 
@@ -76,6 +82,7 @@ public class PlatformOcrEngine : IOcrEngine {
 
     public OcrResult RecognizeFile(string imagePath, OcrOptions options) {
         OcrOptions opts = options != null ? options : new OcrOptions();
+#if MACOS || WINDOWS || (LINUX && !ANDROID && !OHOS)
         if (!PlatformOcrEngine.IsSafeImagePath(imagePath) || !File.Exists(imagePath)) {
             return OcrResult.Failure(opts.Language, "Image file not found or invalid path");
         }
@@ -99,6 +106,9 @@ public class PlatformOcrEngine : IOcrEngine {
             return OcrResult.Failure(opts.Language, "tesseract exited with code " + res.exitCode.ToString());
         }
         return PlatformOcrEngine.ParseTesseractTsv(res.lines, opts.Language, opts.MinConfidence);
+#else
+        return OcrResult.Failure(opts.Language, "OCR CLI backend is not supported on this platform");
+#endif
     }
 
     // 解析 Tesseract TSV 输出（12 列：level page_num block_num par_num line_num word_num left top width height conf text）。
