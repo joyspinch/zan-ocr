@@ -11,7 +11,7 @@ namespace Zan.Ocr;
 public class PlatformOcrEngine : IOcrEngine {
     public string EngineName() {
 #if MACOS
-        return PlatformOcrEngine.HasVisionFramework() ? "macOS.Vision+Tesseract" : "macOS.Tesseract";
+        return "macOS.Tesseract";
 #elif LINUX && !ANDROID && !OHOS
         return "Linux.Tesseract";
 #elif WINDOWS
