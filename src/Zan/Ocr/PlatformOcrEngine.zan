@@ -7,11 +7,11 @@ using System.Text;
 
 namespace Zan.Ocr;
 
-// 跨平台原生 OCR 引擎（macOS Vision.framework 探测 + 跨平台安全 argv tesseract TSV 解析）。
+// 跨平台原生 OCR 引擎（macOS Vision.framework 进程内原生识别 + 跨平台安全 argv tesseract TSV 解析）。
 public class PlatformOcrEngine : IOcrEngine {
     public string EngineName() {
 #if MACOS
-        return "macOS.Tesseract";
+        return PlatformOcrEngine.HasVisionFramework() ? "macOS.Vision" : "macOS.Tesseract";
 #elif LINUX && !ANDROID && !OHOS
         return "Linux.Tesseract";
 #elif WINDOWS
@@ -30,7 +30,7 @@ public class PlatformOcrEngine : IOcrEngine {
 #endif
     }
 
-    public bool IsAvailable() {
+    private static bool HasTesseractCli() {
 #if MACOS || WINDOWS || (LINUX && !ANDROID && !OHOS)
         List<string> args = new List<string>();
         args.Add("--version");
@@ -41,18 +41,40 @@ public class PlatformOcrEngine : IOcrEngine {
 #endif
     }
 
+    public bool IsAvailable() {
+#if MACOS
+        if (PlatformOcrEngine.HasVisionFramework()) { return true; }
+        return PlatformOcrEngine.HasTesseractCli();
+#elif WINDOWS || (LINUX && !ANDROID && !OHOS)
+        return PlatformOcrEngine.HasTesseractCli();
+#else
+        return false;
+#endif
+    }
+
     public List<string> ListLanguages() {
         List<string> langs = new List<string>();
+#if MACOS
+        List<string> vLangs = PlatformOcrEngine.MacListVisionLanguages();
+        for (int i = 0; i < vLangs.Count; i = i + 1) {
+            langs.Add(vLangs[i]);
+        }
+#endif
 #if MACOS || WINDOWS || (LINUX && !ANDROID && !OHOS)
         List<string> args = new List<string>();
         args.Add("--list-langs");
         ProcessResult res = Process.CaptureSafe("tesseract", args, 3000);
-        if (res.exitCode != 0) { return langs; }
-        for (int i = 0; i < res.lines.Count; i = i + 1) {
-            string line = res.lines[i].Trim();
-            if (line.Length == 0) { continue; }
-            if (line.StartsWith("List of available")) { continue; }
-            langs.Add(line);
+        if (res.exitCode == 0 && res.lines != null) {
+            for (int i = 0; i < res.lines.Count; i = i + 1) {
+                string line = res.lines[i].Trim();
+                if (line.Length == 0) { continue; }
+                if (line.StartsWith("List of available")) { continue; }
+                bool dup = false;
+                for (int k = 0; k < langs.Count; k = k + 1) {
+                    if (langs[k] == line) { dup = true; break; }
+                }
+                if (!dup) { langs.Add(line); }
+            }
         }
 #endif
         return langs;
@@ -89,6 +111,13 @@ public class PlatformOcrEngine : IOcrEngine {
         if (!PlatformOcrEngine.IsSafeLanguageCode(opts.Language)) {
             return OcrResult.Failure(opts.Language, "Invalid OCR language code");
         }
+#if MACOS
+        if (PlatformOcrEngine.HasVisionFramework()) {
+            OcrResult vRes = PlatformOcrEngine.MacRecognizeWithVision(imagePath, opts);
+            if (vRes.Success) { return vRes; }
+            if (!PlatformOcrEngine.HasTesseractCli()) { return vRes; }
+        }
+#endif
         int psm = opts.PageSegMode;
         if (psm < 0) { psm = 0; }
         if (psm > 13) { psm = 13; }
@@ -107,9 +136,270 @@ public class PlatformOcrEngine : IOcrEngine {
         }
         return PlatformOcrEngine.ParseTesseractTsv(res.lines, opts.Language, opts.MinConfidence);
 #else
-        return OcrResult.Failure(opts.Language, "OCR CLI backend is not supported on this platform");
+        return OcrResult.Failure(opts.Language, "OCR backend is not supported on this platform");
 #endif
     }
+
+#if MACOS
+    private static nint ObjcCls(nint fnCls, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnCls, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint ObjcSel(nint fnSel, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnSel, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint MakeNsStr(nint fnCls, nint fnSel, nint fnSend, string s) {
+        nint cls = PlatformOcrEngine.ObjcCls(fnCls, "NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", fnSend, cls, PlatformOcrEngine.ObjcSel(fnSel, "stringWithUTF8String:"), p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static string ReadNsStr(nint fnSel, nint fnSend, nint nsStr) {
+        if (nsStr == (nint)0) { return ""; }
+        nint utf8 = NativeMemory.InvokeWithCC<nint>("c", fnSend, nsStr, PlatformOcrEngine.ObjcSel(fnSel, "UTF8String"));
+        if (utf8 == (nint)0) { return ""; }
+        return Marshal.PtrToStringUtf8(utf8) ?? "";
+    }
+
+    private static string MapToVisionLang(string code) {
+        string c = code.Trim().ToLower();
+        if (c == "eng" || c == "en") { return "en-US"; }
+        if (c == "chi_sim" || c == "zho" || c == "zh" || c == "zh_cn" || c == "zh-cn") { return "zh-Hans"; }
+        if (c == "chi_tra" || c == "zh_tw" || c == "zh-tw" || c == "zh_hk" || c == "zh-hk") { return "zh-Hant"; }
+        if (c == "jpn" || c == "ja") { return "ja-JP"; }
+        if (c == "kor" || c == "ko") { return "ko-KR"; }
+        if (c == "fra" || c == "fre" || c == "fr") { return "fr-FR"; }
+        if (c == "deu" || c == "ger" || c == "de") { return "de-DE"; }
+        if (c == "spa" || c == "es") { return "es-ES"; }
+        if (c == "ita" || c == "it") { return "it-IT"; }
+        if (c == "por" || c == "pt") { return "pt-BR"; }
+        if (c == "rus" || c == "ru") { return "ru-RU"; }
+        return code.Trim();
+    }
+
+    private static List<string> MacListVisionLanguages() {
+        List<string> outList = new List<string>();
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint vis = Interop.Load("/System/Library/Frameworks/Vision.framework/Vision");
+        if (objc == (nint)0 || fnd == (nint)0 || vis == (nint)0) { return outList; }
+
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        nint fnPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0) { return outList; }
+
+        nint pool = fnPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", fnPush) : (nint)0;
+        nint errOut = NativeMemory.Alloc(8);
+        nint req = (nint)0;
+        try {
+            if (errOut == (nint)0) { return outList; }
+            Marshal.WriteIntPtr(errOut, (nint)0);
+            nint reqCls = PlatformOcrEngine.ObjcCls(fnCls, "VNRecognizeTextRequest");
+            if (reqCls == (nint)0) { return outList; }
+            req = NativeMemory.InvokeWithCC<nint>("c", fnSend, reqCls, PlatformOcrEngine.ObjcSel(fnSel, "new"));
+            if (req == (nint)0) { return outList; }
+            nint arr = NativeMemory.InvokeWithCC<nint>("c", fnSend, req, PlatformOcrEngine.ObjcSel(fnSel, "supportedRecognitionLanguagesAndReturnError:"), errOut);
+            if (arr != (nint)0) {
+                long cnt = NativeMemory.InvokeWithCC<long>("c", fnSend, arr, PlatformOcrEngine.ObjcSel(fnSel, "count"));
+                nint selAt = PlatformOcrEngine.ObjcSel(fnSel, "objectAtIndex:");
+                for (long i = 0L; i < cnt; i = i + 1L) {
+                    nint item = NativeMemory.InvokeWithCC<nint>("c", fnSend, arr, selAt, (nint)i);
+                    string s = PlatformOcrEngine.ReadNsStr(fnSel, fnSend, item);
+                    if (s.Length > 0) { outList.Add(s); }
+                }
+            }
+        } finally {
+            if (req != (nint)0) { NativeMemory.InvokeWithCC<nint>("c", fnSend, req, PlatformOcrEngine.ObjcSel(fnSel, "release")); }
+            if (errOut != (nint)0) { NativeMemory.Free(errOut); }
+            if (pool != (nint)0 && fnPop != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnPop, pool); }
+        }
+        return outList;
+    }
+
+    private static OcrResult MacRecognizeWithVision(string imagePath, OcrOptions opts) {
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint vis = Interop.Load("/System/Library/Frameworks/Vision.framework/Vision");
+        nint iio = Interop.Load("/System/Library/Frameworks/ImageIO.framework/ImageIO");
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (objc == (nint)0 || fnd == (nint)0 || vis == (nint)0) {
+            return OcrResult.Failure(opts.Language, "Vision.framework is unavailable");
+        }
+
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        nint fnPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0) {
+            return OcrResult.Failure(opts.Language, "Objective-C runtime symbols missing");
+        }
+
+        nint pool = fnPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", fnPush) : (nint)0;
+        nint handler = (nint)0;
+        nint req = (nint)0;
+        nint errOut = NativeMemory.Alloc(8);
+        nint boxBuf = NativeMemory.Alloc(32);
+        try {
+            if (errOut == (nint)0 || boxBuf == (nint)0) {
+                return OcrResult.Failure(opts.Language, "Out of native memory");
+            }
+            string fullPath = Path.GetFullPath(imagePath);
+            nint urlCls = PlatformOcrEngine.ObjcCls(fnCls, "NSURL");
+            nint pathNs = PlatformOcrEngine.MakeNsStr(fnCls, fnSel, fnSend, fullPath);
+            nint url = NativeMemory.InvokeWithCC<nint>("c", fnSend, urlCls, PlatformOcrEngine.ObjcSel(fnSel, "fileURLWithPath:"), pathNs);
+            if (url == (nint)0) {
+                return OcrResult.Failure(opts.Language, "Failed to construct NSURL for image");
+            }
+
+            // 读取真实图像宽高以换算 Vision 归一化坐标（左下角 0..1 -> 左上角像素）
+            int imgW = 1000;
+            int imgH = 1000;
+            if (iio != (nint)0 && cg != (nint)0) {
+                nint fnSrcUrl = Interop.Symbol(iio, "CGImageSourceCreateWithURL");
+                nint fnSrcImg = Interop.Symbol(iio, "CGImageSourceCreateImageAtIndex");
+                nint fnW = Interop.Symbol(cg, "CGImageGetWidth");
+                nint fnH = Interop.Symbol(cg, "CGImageGetHeight");
+                nint fnImgRel = Interop.Symbol(cg, "CGImageRelease");
+                nint fnCfRel = cf != (nint)0 ? Interop.Symbol(cf, "CFRelease") : (nint)0;
+                if (fnSrcUrl != (nint)0 && fnSrcImg != (nint)0 && fnW != (nint)0 && fnH != (nint)0) {
+                    nint src = NativeMemory.InvokeWithCC<nint>("c", fnSrcUrl, url, (nint)0);
+                    if (src != (nint)0) {
+                        nint cgImg = NativeMemory.InvokeWithCC<nint>("c", fnSrcImg, src, 0L, (nint)0);
+                        if (cgImg != (nint)0) {
+                            int pw = (int)NativeMemory.InvokeWithCC<long>("c", fnW, cgImg);
+                            int ph = (int)NativeMemory.InvokeWithCC<long>("c", fnH, cgImg);
+                            if (pw > 0 && ph > 0) { imgW = pw; imgH = ph; }
+                            if (fnImgRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnImgRel, cgImg); }
+                        }
+                        if (fnCfRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCfRel, src); }
+                    }
+                }
+            }
+
+            nint dictCls = PlatformOcrEngine.ObjcCls(fnCls, "NSDictionary");
+            nint emptyDict = NativeMemory.InvokeWithCC<nint>("c", fnSend, dictCls, PlatformOcrEngine.ObjcSel(fnSel, "dictionary"));
+            nint handlerCls = PlatformOcrEngine.ObjcCls(fnCls, "VNImageRequestHandler");
+            nint handlerAlloc = NativeMemory.InvokeWithCC<nint>("c", fnSend, handlerCls, PlatformOcrEngine.ObjcSel(fnSel, "alloc"));
+            handler = NativeMemory.InvokeWithCC<nint>("c", fnSend, handlerAlloc, PlatformOcrEngine.ObjcSel(fnSel, "initWithURL:options:"), url, emptyDict);
+            if (handler == (nint)0) {
+                return OcrResult.Failure(opts.Language, "Failed to initialize VNImageRequestHandler");
+            }
+
+            nint reqCls = PlatformOcrEngine.ObjcCls(fnCls, "VNRecognizeTextRequest");
+            req = NativeMemory.InvokeWithCC<nint>("c", fnSend, reqCls, PlatformOcrEngine.ObjcSel(fnSel, "new"));
+            if (req == (nint)0) {
+                return OcrResult.Failure(opts.Language, "Failed to initialize VNRecognizeTextRequest");
+            }
+            // VNRequestTextRecognitionLevelAccurate = 0
+            NativeMemory.InvokeWithCC<int>("c", fnSend, req, PlatformOcrEngine.ObjcSel(fnSel, "setRecognitionLevel:"), 0L);
+            NativeMemory.InvokeWithCC<int>("c", fnSend, req, PlatformOcrEngine.ObjcSel(fnSel, "setUsesLanguageCorrection:"), 1);
+
+            // 构造语言数组（支持 "chi_sim+eng" 等多语言组合）
+            nint mutArrCls = PlatformOcrEngine.ObjcCls(fnCls, "NSMutableArray");
+            nint langArr = NativeMemory.InvokeWithCC<nint>("c", fnSend, mutArrCls, PlatformOcrEngine.ObjcSel(fnSel, "array"));
+            if (langArr != (nint)0 && opts.Language != null && opts.Language.Length > 0) {
+                List<string> parts = opts.Language.Split("+");
+                nint selAdd = PlatformOcrEngine.ObjcSel(fnSel, "addObject:");
+                for (int i = 0; i < parts.Count; i = i + 1) {
+                    string mapped = PlatformOcrEngine.MapToVisionLang(parts[i]);
+                    if (mapped.Length > 0) {
+                        nint ns = PlatformOcrEngine.MakeNsStr(fnCls, fnSel, fnSend, mapped);
+                        if (ns != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnSend, langArr, selAdd, ns); }
+                    }
+                }
+                NativeMemory.InvokeWithCC<int>("c", fnSend, req, PlatformOcrEngine.ObjcSel(fnSel, "setRecognitionLanguages:"), langArr);
+            }
+
+            nint arrCls = PlatformOcrEngine.ObjcCls(fnCls, "NSArray");
+            nint reqArr = NativeMemory.InvokeWithCC<nint>("c", fnSend, arrCls, PlatformOcrEngine.ObjcSel(fnSel, "arrayWithObject:"), req);
+            Marshal.WriteIntPtr(errOut, (nint)0);
+            int ok = NativeMemory.InvokeWithCC<int>("c", fnSend, handler, PlatformOcrEngine.ObjcSel(fnSel, "performRequests:error:"), reqArr, errOut);
+            if ((ok & 255) == 0) {
+                nint errObj = Marshal.ReadIntPtr(errOut);
+                string errMsg = "Vision performRequests failed";
+                if (errObj != (nint)0) {
+                    string desc = PlatformOcrEngine.ReadNsStr(fnSel, fnSend,
+                        NativeMemory.InvokeWithCC<nint>("c", fnSend, errObj, PlatformOcrEngine.ObjcSel(fnSel, "localizedDescription")));
+                    if (desc.Length > 0) { errMsg = desc; }
+                }
+                return OcrResult.Failure(opts.Language, errMsg);
+            }
+
+            List<OcrTextBlock> blocks = new List<OcrTextBlock>();
+            StringBuilder fullText = new StringBuilder();
+            nint results = NativeMemory.InvokeWithCC<nint>("c", fnSend, req, PlatformOcrEngine.ObjcSel(fnSel, "results"));
+            if (results != (nint)0) {
+                long cnt = NativeMemory.InvokeWithCC<long>("c", fnSend, results, PlatformOcrEngine.ObjcSel(fnSel, "count"));
+                nint selAt = PlatformOcrEngine.ObjcSel(fnSel, "objectAtIndex:");
+                nint selTop = PlatformOcrEngine.ObjcSel(fnSel, "topCandidates:");
+                nint selStr = PlatformOcrEngine.ObjcSel(fnSel, "string");
+                nint selConf = PlatformOcrEngine.ObjcSel(fnSel, "confidence");
+                nint selValKey = PlatformOcrEngine.ObjcSel(fnSel, "valueForKey:");
+                nint selGetVal = PlatformOcrEngine.ObjcSel(fnSel, "getValue:size:");
+                nint keyBbox = PlatformOcrEngine.MakeNsStr(fnCls, fnSel, fnSend, "boundingBox");
+
+                for (long i = 0L; i < cnt; i = i + 1L) {
+                    nint obs = NativeMemory.InvokeWithCC<nint>("c", fnSend, results, selAt, (nint)i);
+                    if (obs == (nint)0) { continue; }
+                    nint cands = NativeMemory.InvokeWithCC<nint>("c", fnSend, obs, selTop, 1L);
+                    if (cands == (nint)0) { continue; }
+                    long cCnt = NativeMemory.InvokeWithCC<long>("c", fnSend, cands, PlatformOcrEngine.ObjcSel(fnSel, "count"));
+                    if (cCnt <= 0L) { continue; }
+                    nint cand = NativeMemory.InvokeWithCC<nint>("c", fnSend, cands, selAt, (nint)0);
+                    if (cand == (nint)0) { continue; }
+                    string text = PlatformOcrEngine.ReadNsStr(fnSel, fnSend, NativeMemory.InvokeWithCC<nint>("c", fnSend, cand, selStr)).Trim();
+                    if (text.Length == 0) { continue; }
+                    double conf = (double)NativeMemory.InvokeWithCC<float>("c", fnSend, cand, selConf);
+                    if (conf < opts.MinConfidence) { continue; }
+
+                    int px = 0;
+                    int py = 0;
+                    int pw = 0;
+                    int ph = 0;
+                    nint boxVal = NativeMemory.InvokeWithCC<nint>("c", fnSend, obs, selValKey, keyBbox);
+                    if (boxVal != (nint)0) {
+                        NativeMemory.Fill(boxBuf, 0, 32);
+                        NativeMemory.InvokeWithCC<int>("c", fnSend, boxVal, selGetVal, boxBuf, 32L);
+                        Span<double> d = new Span<double>(boxBuf, 4);
+                        px = (int)(d[0] * (double)imgW + 0.5);
+                        py = (int)((1.0 - d[1] - d[3]) * (double)imgH + 0.5);
+                        pw = (int)(d[2] * (double)imgW + 0.5);
+                        ph = (int)(d[3] * (double)imgH + 0.5);
+                    }
+                    blocks.Add(new OcrTextBlock(text, conf, new OcrRect(px, py, pw, ph), 0));
+                    if (fullText.Length > 0) { fullText.Append("\n"); }
+                    fullText.Append(text);
+                }
+            }
+            return new OcrResult(true, fullText.ToString(), blocks, opts.Language, "");
+        } finally {
+            nint selRel = PlatformOcrEngine.ObjcSel(fnSel, "release");
+            if (req != (nint)0) { NativeMemory.InvokeWithCC<nint>("c", fnSend, req, selRel); }
+            if (handler != (nint)0) { NativeMemory.InvokeWithCC<nint>("c", fnSend, handler, selRel); }
+            if (boxBuf != (nint)0) { NativeMemory.Free(boxBuf); }
+            if (errOut != (nint)0) { NativeMemory.Free(errOut); }
+            if (pool != (nint)0 && fnPop != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnPop, pool); }
+        }
+    }
+#endif
 
     // 解析 Tesseract TSV 输出（12 列：level page_num block_num par_num line_num word_num left top width height conf text）。
     public static OcrResult ParseTesseractTsv(List<string> lines, string language, double minConfidence) {
