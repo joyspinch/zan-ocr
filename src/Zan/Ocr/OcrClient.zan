@@ -10,9 +10,9 @@ namespace Zan.Ocr;
 // 跨平台 OCR 引擎门面（单层扁平直连 macOS Vision.framework + 跨平台安全 argv Tesseract TSV 解析；支持离线确定性内存仿真）。
 public class OcrClient {
     private bool _simulated;
-    private Dictionary<string, OcrResult> _simResults;
-    private List<string> _simLanguages;
-    public List<string> RecognizeHistory;
+    private Dictionary<string, OcrResult> _simResults = new Dictionary<string, OcrResult>();
+    private List<string> _simLanguages = new List<string>();
+    public List<string>? RecognizeHistory;
 
     public OcrClient() {
         this._simulated = false;
@@ -148,8 +148,8 @@ public class OcrClient {
     public OcrResult RecognizeFile(string imagePath, OcrOptions options) {
         OcrOptions opts = options != null ? options : new OcrOptions();
         if (this._simulated) {
-            this.RecognizeHistory.Add(imagePath != null ? imagePath : "");
-            OcrResult baseRes = null;
+            this.RecognizeHistory!.Add(imagePath != null ? imagePath : "");
+            OcrResult baseRes;
             if (imagePath != null && this._simResults.TryGetValue(imagePath, out baseRes) && baseRes != null) {
                 if (opts.MinConfidence > 0.0) {
                     List<OcrTextBlock> kept = baseRes.FilterByConfidence(opts.MinConfidence);
